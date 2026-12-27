@@ -25,7 +25,7 @@ With my Christmas staycation this year I decided to whip something up that works
 - One to eight Zigbee temperature sensors supporting periodic temperature reports through direct binding.
 - One or more Zigbee outlets supporting standard On/Off commands.
 
-The firmware runs the ESP32-C6 as a Zigbee device/router that exposes standard Zigbee properties. Once joined to the Zigbee network and bound to the sensors and outlets, communication _should_ survive the Zigbee Coordinator going offline — assuming you have a _stable_ Zigbee mesh network. If you frequently have Zigbee devices becoming unavailable/non-responsive you should get that sorted before depending on three Zigbee devices being able to keep in communication with each other.
+The firmware runs the ESP32-C6 as a Zigbee device/router that exposes standard Zigbee properties. Once joined to the Zigbee network and bound to the sensors and outlets, communication _should_ survive the Zigbee Coordinator going offline — assuming you have a _stable_ Zigbee mesh network. If you frequently have Zigbee devices becoming unavailable/non-responsive you should get that sorted before depending on multiple Zigbee devices being able to maintain communication with each other.
 
 In theory, being a standard Zigbee device, it should work with any smart home platform that supports Zigbee and allows for creating Zigbee bindings and adjusting reporting settings. Home Assistant w/ Zigbee2MQTT is what I run and have tested, no special device handling was added to either.
 
@@ -69,7 +69,9 @@ The [repo](https://github.com/psitem/dorhea-esp32-c6-enclosure) includes two bas
 
 This is a hobby project, not a certified safety device, and it comes with no warranty. It can fail in two ways: the water can freeze, or the heat can stay on. Decide which would be worse for you, and don't let this be the only thing protecting your animals. Check their water every day.
 
-See [RISKS.md](RISKS.md) for what can go wrong, what happens when it does, and what helps, including the alerts to set up.
+- [RISKS.md](RISKS.md): what can go wrong, what happens when it does, and what helps, including the alerts to set up.
+- [TESTING.md](TESTING.md): tests to run before you rely on it, its limitations, and what to do if a sensor goes silent.
+- [ISSUES.md](ISSUES.md): a known problem in the Zigbee library, and how the firmware works around it.
 
 ## Install
 
@@ -190,17 +192,13 @@ These values are read-only:
 - **Manual switching:** if you switch a bound outlet by hand, the board switches it back.
 - **Coordinator offline:** the board communicates directly with the sensors and outlets, so it should keep working. If it restarts while the coordinator is offline, it starts controlling the outlets after one minute. This has not been tested on hardware.
 
-## What the safety timer does and does not do
+## The safety timer is a trade-off
 
-The timer runs in the outlet. It protects against **this board** losing power, crashing or losing its radio connection. It does **not** protect against sensor failure: while the board is running, it keeps renewing the timer, and **Heat if sensors lost** decides what happens when the sensors fail.
+While heating, the board keeps renewing a shut-off timer in each outlet that supports one. If the board dies, those outlets switch themselves off, so the heat can't stay on. The price is that the water can then freeze, even though the outlets and dishes still work.
 
-When switching an outlet on, the board first sends only a timed On command. If the outlet doesn't confirm it, the board adds a plain On command 10 seconds later, for outlets that don't understand the timed one.
+With **Outlet safety timer** at 0, the outlets instead stay however they were when the board stopped: on if it was heating, off if it wasn't. Neither choice keeps the water liquid without a working board.
 
-Once an outlet has confirmed switching on from the timed On alone, the board renews it with the timed On only. If two sends in a row go unconfirmed, the board adds the plain On again, because keeping the water liquid comes first. The board can't tell whether an outlet that reports nothing understands the timer, so those outlets, and groups, get both commands at every renewal. ThirdReality plugs are also sent their own countdown setting each time.
-
-This does not guarantee that an outlet always has a timer running while it is on. An outlet without timer support stays on if the board dies, and the firmware cannot prevent that. Use heated dishes that have their own thermostat or thermal cutoff.
-
-If you shorten the timer, the change takes full effect the next time the outlets switch on.
+Not every outlet supports the timer, so [test yours](RISKS.md#not-all-outlets-support-a-shut-off-timer). For the details, see [What the safety timer does and does not do](RISKS.md#what-the-safety-timer-does-and-does-not-do).
 
 ## LED
 
@@ -235,7 +233,9 @@ For the two warnings, white or purple alternates with the solid blue, green or a
 
 ## Fahrenheit in Home Assistant
 
-The device reports all temperatures in Celsius. Home Assistant converts the temperature reading to your preferred unit, but it shows the two thresholds in °C because Zigbee2MQTT doesn't identify them as temperatures. To have the thresholds converted as well, add this under the device's entry in Zigbee2MQTT's `configuration.yaml`. This has not been tested.
+Home Assistant can show the temperature reading in °F, even though the board reports it in °C. It follows your Home Assistant unit system, and you can also choose the unit for this reading alone under **Unit of measurement** in the entity's settings.
+
+Only the two thresholds stay in °C, because Zigbee2MQTT doesn't identify them as temperatures. To have them converted as well, add this under the device's entry in Zigbee2MQTT's `configuration.yaml`. This has not been tested.
 
 ```yaml
     homeassistant:
@@ -248,66 +248,6 @@ The device reports all temperatures in Celsius. Home Assistant converts the temp
 ## Logs
 
 Lines tagged `thawmostat` describe what the thermostat is doing. The Zigbee library's message-by-message detail is hidden. To see it, delete the `zigbee: INFO` line under `logger:` in the YAML.
-
-## Testing
-
-Watch the log over USB while testing, and start with a lamp as the load. To test sensor failures without a long wait, set **Sensor warning** to 5 and **Sensor timeout** to 10. Restore both settings afterwards.
-
-| #  | Do this | Expected result |
-| -- | ------- | --------------- |
-| 1  | Tap BOOT | The outlets switch on, the LED is solid white, and the outlets switch off after 2 minutes |
-| 2  | Raise "on" above the temperature, or chill the sensor to below "on" | The outlets switch on within seconds, and **Outlets confirmed on** follows |
-| 3  | Set "on" back to 1.5 and "off" back to 3.5 | The outlets switch off once the reading is 3.5 or higher |
-| 4  | Press the plug's button while heating | The plug switches back on within about 20 seconds, or about a minute if it doesn't report its state |
-| 5  | Unplug an outlet, then change the heat demand | **Outlet problem** appears within about 2 minutes. The outlet switches to the right state soon after you plug it back in |
-| 6  | Bind a second outlet, then unbind it | Each change is noticed within 30 seconds, and the unbound outlet is switched off |
-| 7  | Remove one sensor's battery | **Sensor problem** appears at the warning time, and the other sensors stay in control |
-| 8  | Remove the batteries from all the sensors | At the timeout, the outlets follow **Heat if sensors lost**. Try both settings |
-| 9  | Refit the batteries | The problem clears and the thresholds take over again |
-| 10 | Unplug the board while heating, then plug it back in | Heating resumes |
-| 11 | Stop Zigbee2MQTT, then restart the board | The board controls the outlets again after about a minute |
-| 12 | **Unplug the board while heating, and leave it unplugged** | The outlets switch off within the safety timer. Don't skip this test |
-| 13 | Start an outlet test, then unplug the board | The outlets switch off within 2 minutes |
-| 14 | Change the LED brightness, then use Identify | The brightness changes, and Identify alternates blue and white at full brightness |
-| 15 | While heating, hold BOOT for 5 seconds and release it | The LED flashes white, the outlets switch off, and the board restarts and flashes blue. You then need to join and bind it again |
-| 16 | Remove a sensor's battery, then restart the board | **Sensor problem** appears at the warning time |
-| 17 | Turn on **Wireless update**, but don't install anything | The LED is solid cyan, and the board returns to Zigbee by itself after 10 minutes |
-| 18 | Run it for a few days | The log shows no restarts, and no problems appear without a reason |
-
-## Limitations
-
-- "Delivered" does not mean "switched". Only an outlet's own report counts as confirmation.
-- The board cannot detect a sensor that reports plausible but wrong values.
-- The hub shows that there is a problem, but only the USB log shows which sensor or outlet has it.
-- Identify works with the Identify command, not with "trigger effect".
-- **The displayed temperature can be out of date.** When the board has no reading, Zigbee2MQTT and Home Assistant keep showing the last one. Check **Sensor problem** to see whether it is current. Other hubs may show -327.68 °C, which is Zigbee's "invalid" value.
-- The board sends about three messages a minute to each socket that never confirms its state.
-- If you remove or reset the board, the outlets keep the binding that reports their state to it. This does no harm, and Zigbee2MQTT does not list it. To clear it, remove the outlet from the network or factory-reset it.
-- The board relays Zigbee messages for other devices, but not while the wireless update mode is on.
-- Keep the plugs dry, and use outdoor-rated parts and a GFCI circuit.
-
-## If a sensor goes silent
-
-If the board stops receiving a sensor that still updates in Zigbee2MQTT, take the sensor's battery out for 10 seconds and refit it. Binding it again may not be enough.
-
-This can happen when the board's network address changes, because the sensor may keep sending to the old address. You can see the current address on the board's **About** tab in Zigbee2MQTT. If refitting the battery doesn't help, pair the sensor again, then redo its binding and reporting settings.
-
-## Library workaround
-
-The firmware uses [luar123/zigbee_esphome](https://github.com/luar123/zigbee_esphome), pinned to commit `9ab081d`. When that revision receives a report with one value, it does not clear the `next` pointer left in a reused event (in `esp_zb_event.h`). It then follows that pointer, which can crash the board.
-
-The YAML clears the pointer in the report callback, which runs before the library reads it. The callback locates the event from the value pointer that the library passes, and writes only if the pointer and type it finds there match.
-
-- This is safe for the pinned revision because one- and two-byte values are stored inside the event itself.
-- Because the commit is pinned, the layout cannot change unless you edit `ref`. If you do, check `esp_zb_event.h` again, and remove the workaround if the library has been fixed.
-- The workaround does not cover the same flaw in **read** responses, so the firmware never reads attributes from other devices.
-- If a report contains several values, the library uses only the first and never frees the others, which leaks a little memory. Temperature sensors and outlets normally send single-value reports, which don't cause this.
-
-The proper fix is one line in the library's `init_report_attr_data`:
-
-```cpp
-this->event_.report_attr.variables.next = nullptr;
-```
 
 ## License
 

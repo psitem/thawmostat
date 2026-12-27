@@ -53,7 +53,7 @@ esphome:
     # Workaround for a defect in the zigbee library at the revision pinned
     # below: for a one-value attribute report it never clears the "next value"
     # pointer of its reused event buffer, then follows it. Registered before
-    # any report can arrive. See README, "Library workaround".
+    # any report can arrive. See ISSUES.md, "Library workaround".
     - priority: 800
       then:
         - lambda: |-

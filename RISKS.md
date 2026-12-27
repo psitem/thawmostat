@@ -47,9 +47,26 @@ To thaw a dish, raise **Heat on at or below** above the current temperature. The
 
 Find out what your dish does when it runs dry. If it can overheat, don't rely on this project to prevent that.
 
+## What the safety timer does and does not do
+
+The safety timer runs in the outlet, not on the board. It protects against **the board** losing power, crashing or losing its radio connection: once the board stops renewing the timer, the outlet switches itself off. That keeps the heat from staying on, but it can't keep the water liquid. See [The safety timer is a trade-off](README.md#the-safety-timer-is-a-trade-off).
+
+It does **not** protect against:
+
+- **Sensor failure.** While the board is running, it keeps renewing the timer, and **Heat if sensors lost** decides what happens when the sensors fail.
+- **An outlet without timer support.** It stays on if the board dies, and the firmware can't prevent that. Use heated dishes that have their own thermostat or thermal cutoff.
+
+When switching an outlet on, the board first sends only a timed On command. If the outlet doesn't confirm it, the board adds a plain On command 10 seconds later, for outlets that don't understand the timed one.
+
+Once an outlet has confirmed switching on from the timed On alone, the board renews it with the timed On only. If two sends in a row go unconfirmed, the board adds the plain On again, because keeping the water liquid comes first. The board can't tell whether an outlet that reports nothing understands the timer, so those outlets, and groups, get both commands at every renewal. ThirdReality plugs are also sent their own countdown setting each time.
+
+None of this guarantees that an outlet always has a timer running while it is on. The next two sections cover the main exceptions.
+
+If you shorten the timer, the change takes full effect the next time the outlets switch on.
+
 ## Not all outlets support a shut-off timer
 
-The safety timer runs in the outlet, not on the board. The board sends the standard Zigbee command to switch on for a limited time, but not every outlet supports it. One that doesn't can still switch on and off normally, so everything looks fine until the board dies. Then the outlet stays on, and nothing here can switch it off.
+To start the safety timer, the board sends the standard Zigbee command to switch on for a limited time, but not every outlet supports it. One that doesn't can still switch on and off normally, so everything looks fine until the board dies. Then the outlet stays on, and nothing here can switch it off.
 
 The board can't tell you whether the timer works, and neither **Outlets confirmed on** nor the outlet's specifications prove it. The only way to know is to test each model you use:
 
@@ -67,7 +84,3 @@ Some outlets return to their previous state after a power outage, but that doesn
 This is normally brief. When the board starts, it tells every outlet to be on or off, usually within a minute, and switching one on starts its timer again. If only the outlet lost power, the board renews the timer within 5 minutes. But if the board doesn't come back, the outlet stays on until someone switches it off.
 
 To avoid this, set the outlet to stay **off** when its power returns. In Zigbee2MQTT, this setting is usually called **power-on behavior**, if the outlet supports it. The board then switches the outlet on again if heat is needed. As with the timer, the price is that there is no heat until the board is back.
-
-## The safety timer is a trade-off
-
-With an outlet that supports it, the timer makes sure that a dead board can't leave the heat on. The price is that a dead board also means no heat, so the water can freeze even though the outlets and dishes still work. With the timer at 0, the outlets instead stay however they were when the board stopped: on if it was heating, off if it wasn't. Neither choice keeps the water liquid without a working board. See [What the safety timer does and does not do](README.md#what-the-safety-timer-does-and-does-not-do).
