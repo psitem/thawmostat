@@ -1,0 +1,1703 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# =====================================================================
+#  Thawmostat: a standalone Zigbee thermostat for heated water dishes
+#  A Zigbee router built with ESPHome.
+#  Board: ESP32-C6 dev board (DevKitM-1 style pinout)
+#
+#  Nothing about your devices is written into this file. Join it to your
+#  Zigbee network, then use your Zigbee software to:
+#    - bind each temperature sensor  -> this device, endpoint 1
+#    - bind this device's endpoint 1 -> each outlet (On/Off), or a group
+#  Settings are changed from the same software. All temperatures are C.
+#
+#  LED: flashing blue = not on a network   solid blue = no reading yet
+#       green = idle    amber = heating    white = outlet test
+#       alternating white = sensor warning, purple = outlet problem
+#       flashing red   = no usable temperature
+#       flashing white = leaving the network   blue/white = Identify
+#       solid cyan     = wireless update
+#  BOOT: tap = test outlets for 2 min.  Hold 5 s and release = switch the
+#        outlets off, then forget the network.
+#
+#  What protects what:
+#    - The outlet's own timer covers THIS BOARD dying or losing radio.
+#      It only works on outlets that support a timed On.
+#    - "Heat if sensors lost" covers SENSORS going quiet.
+# =====================================================================
+
+substitutions:
+  name: thawmostat
+  friendly_name: Thawmostat
+  version: "2.5.0"
+  # Factory defaults. Users change these over Zigbee, not here.
+  default_on_c: "1.5"            # heat on at or below
+  default_off_c: "3.5"           # heat off at or above
+  default_sensor_warning: "70"   # minutes
+  default_sensor_timeout: "130"  # minutes
+  default_safety_off: "60"       # minutes, 0 = off
+  default_led: "15"              # percent
+  log_port: USB_SERIAL_JTAG      # UART0 if the USB socket uses a serial chip
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+  min_version: 2026.12.0
+  project:
+    name: diy.thawmostat
+    version: ${version}
+  includes:
+    - <esp_zigbee.h>
+    - <nvs.h>
+    - <driver/usb_serial_jtag.h>
+  on_boot:
+    # Workaround for a defect in the zigbee library at the revision pinned
+    # below: for a one-value attribute report it never clears the "next value"
+    # pointer of its reused event buffer, then follows it. Registered before
+    # any report can arrive. See README, "Library workaround".
+    - priority: 800
+      then:
+        - lambda: |-
+            auto unlink = [](void *value, uint8_t type, ezb_address_t, uint8_t) {
+              using Report = decltype(std::declval<esphome::zigbee::ZBEvent &>().event_.report_attr);
+              if (value == nullptr || (type != EZB_ZCL_ATTR_TYPE_INT16 && type != EZB_ZCL_ATTR_TYPE_BOOL)) return;
+              auto *report = reinterpret_cast<Report *>(static_cast<uint8_t *>(value) - offsetof(Report, inline_data));
+              // Write only if this really is the structure we expect.
+              if (report->variables.attr_value != value || report->variables.attr_type != type) return;
+              report->variables.next = nullptr;
+            };
+            id(z_sensor_in).add_on_report_callback(unlink);
+            id(z_outlet_in).add_on_report_callback(unlink);
+            // Hold back the Zigbee task, which the library creates next, until
+            // the step below has run.
+            id(loop_priority) = uxTaskPriorityGet(nullptr);
+            vTaskPrioritySet(nullptr, 2);
+    # Make room for links (bindings): the hub takes one for each value it
+    # follows, and up to 16 are for outlets. Must run after the library has set
+    # up the Zigbee stack and before it starts it.
+    - priority: 599
+      then:
+        - lambda: |-
+            ezb_mem_config_t memory = {};  // 0 leaves a size at its default
+            memory.aps_bind_table_src_size = 32;
+            memory.aps_bind_table_dst_size = 32;
+            if (ezb_dev_is_started() || ezb_config_memory(&memory) != EZB_ERR_NONE)
+              ESP_LOGW("thawmostat", "could not make room for more bindings");
+            vTaskPrioritySet(nullptr, id(loop_priority));
+    # Connected to a computer without a working Wi-Fi saved: have Wi-Fi on from the
+    # start, so that ESPHome Web finds it ready. Opening the USB connection restarts
+    # the board, and it asks right after that. The "Wi-Fi setup" interval below
+    # switches it off again.
+    - priority: 200
+      then:
+        - lambda: |-
+            nvs_handle_t nvs;
+            uint8_t failed = 0;  // left by the wireless update mode
+            if (nvs_open("thawmostat", NVS_READONLY, &nvs) == ESP_OK) {
+              nvs_get_u8(nvs, "wifi_failed", &failed);
+              nvs_close(nvs);
+            }
+            id(wifi_failed) = failed != 0;
+            if (id(wifi_saved) && !id(wifi_failed)) return;
+            #ifdef USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG
+            if (!usb_serial_jtag_is_connected()) return;  // false on a charger
+            #endif
+            id(wifi_setup) = true;
+            wifi::global_wifi_component->enable();
+    # Validate the saved settings and copy them into the Zigbee attributes.
+    - priority: -100
+      then:
+        - lambda: |-
+            // A hen dressed for the weather. One log call for every line, so
+            // they all get the same prefix and the picture stays lined up.
+            static const char *const HEN[] = {
+                "           ()",
+                "         .-''-.",
+                "        /::::::\\",
+                "       {========}",
+                "     .'          '.",
+                "    /   O      O   \\",
+                "   |   ''  /\\  ''   |",
+                "   |       \\/       |",
+                "  (##################)",
+                "   '############|###|",
+                " /|             |###| |\\",
+                "( |             '\"\"\"' | )",
+                " \\ \\                 / /",
+                "  '-'.             .'-'",
+                "       '-._______.-'",
+                "          _|   |_"};
+            for (const char *line : HEN) ESP_LOGI("thawmostat", "%s", line);
+        - lambda: |-
+            id(apply_settings).execute();
+            id(z_on).set_attr(id(on_c));
+            id(z_off).set_attr(id(off_c));
+            id(z_warning).set_attr(id(sensor_warning));
+            id(z_timeout).set_attr(id(sensor_timeout));
+            id(z_safety).set_attr(id(safety_off));
+            id(z_led).set_attr(id(led_percent));
+            id(z_enabled).set_attr(id(enabled));
+            id(z_heat_if_lost).set_attr(id(heat_if_lost));
+            id(z_test).set_attr(false);
+
+external_components:
+  - source:
+      type: git
+      url: https://github.com/luar123/zigbee_esphome
+      ref: 9ab081d31e6f71607caded40e9127a01ac4f8fc6
+    components: [zigbee]
+
+esp32:
+  board: esp32-c6-devkitm-1
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+
+# Write changed settings to flash within 10 s (the ESPHome default is a minute),
+# so a power cut soon after a change does not lose it.
+preferences:
+  flash_write_interval: 10s
+
+# Wireless updates. In normal running Wi-Fi is off and only Zigbee is used. The
+# "Wireless update" switch restarts the board in safe mode, where ESPHome starts
+# only Wi-Fi and the updater. Nothing else exists there, so the automations in
+# this block must not use anything defined further down.
+wifi:
+  enable_on_boot: false
+  reboot_timeout: 0s
+
+ota:
+  - platform: esphome      # from Device Builder
+  - platform: web_server   # from the update page below
+
+web_server_base:
+
+safe_mode:
+  id: update_mode
+  reboot_timeout: 10min
+  on_safe_mode:
+    - wifi.enable:
+    # The update page. ESPHome leaves its own upload handler out of safe mode, so
+    # start one here, along with a page that sends a file to it.
+    - lambda: |-
+        ESP_LOGI("thawmostat", "update page: ${name}.local");
+        static const char PAGE[] = R"html(<!doctype html>
+        <meta charset="utf-8"><meta name="viewport" content="width=device-width">
+        <title>Thawmostat update</title>
+        <body style="font:18px sans-serif;max-width:32em;margin:2em auto;padding:0 1em">
+        <h1>Thawmostat</h1>
+        <p>Choose the <b>OTA</b> firmware file, not the factory one. The thermostat is paused until the
+        update is done, or for 10 minutes.</p>
+        <form method="post" action="/update" enctype="multipart/form-data" onsubmit="sending()">
+        <p><input type="file" name="update" required onchange="check(this.files[0])"></p>
+        <p><button disabled>Install</button></p>
+        </form>
+        <p role="status"></p>
+        <script>
+        const button = document.querySelector("button"), note = document.querySelector("[role=status]");
+        async function check(file) {
+          button.disabled = true;
+          note.textContent = "";
+          if (!file) return;
+          const b = new Uint8Array(await file.slice(32, 36).arrayBuffer());
+          const good = b[0] === 0x32 && b[1] === 0x54 && b[2] === 0xCD && b[3] === 0xAB;
+          button.disabled = !good;
+          if (!good) note.textContent = "This is not an OTA firmware file. Nothing was sent.";
+        }
+        function sending() {
+          button.disabled = true;
+          note.textContent = "Installing. This takes about a minute; keep this page open.";
+        }
+        </script>)html";
+        class Page : public AsyncWebHandler {
+         public:
+          bool canHandle(AsyncWebServerRequest *request) const override { return request->method() == HTTP_GET; }
+          void handleRequest(AsyncWebServerRequest *request) override { request->send(200, "text/html", PAGE); }
+        };
+        auto *server = web_server_base::global_web_server_base;
+        server->init();
+        static web_server::WebServerOTAComponent upload;
+        upload.setup();
+        server->add_handler(new Page());
+    # No use waiting here without Wi-Fi. Leave a note, so that the details can be
+    # entered again the next time the board is connected to a computer.
+    - delay: 2min
+    - if:
+        condition:
+          not:
+            wifi.connected:
+        then:
+          - lambda: |-
+              ESP_LOGW("thawmostat", "wireless update: could not join the saved Wi-Fi, back to Zigbee");
+              nvs_handle_t nvs;
+              if (nvs_open("thawmostat", NVS_READWRITE, &nvs) == ESP_OK) {
+                nvs_set_u8(nvs, "wifi_failed", 1);
+                nvs_commit(nvs);
+                nvs_close(nvs);
+              }
+              App.safe_reboot();
+
+# Lets ESPHome Web hand over the Wi-Fi name and password by USB. They are stored
+# on the board, never in this file.
+improv_serial:
+
+logger:
+  hardware_uart: ${log_port}
+  logs:
+    light: WARN
+    # The Zigbee library narrates every message. This device logs what matters
+    # under "thawmostat". Delete this line to see the library's detail again.
+    zigbee: INFO
+
+zigbee:
+  id: zb
+  name: Thawmostat
+  manufacturer: DIY
+  router: true
+  power_supply: 1
+  version: 2
+  endpoints:
+    # ---- endpoint 1: bind sensors to it, and bind it to outlets --------
+    - num: 1
+      device_type: SIMPLE_SENSOR
+      clusters:
+        - id: TEMPERATURE_MEASUREMENT            # coldest reading, shown to the hub
+          attributes:
+            - attribute_id: 0x0000
+              id: z_temperature
+              type: INT16
+              value: -32768
+              # also send a report on every change, so the hub's display isn't
+              # held back by the reporting settings it gives this device
+              report: force
+        - id: TEMPERATURE_MEASUREMENT            # readings from bound sensors
+          role: Client
+          attributes:
+            - attribute_id: 0x0000
+              id: z_sensor_in
+              type: INT16
+              on_report:
+                then:
+                  - lambda: |-
+                      static const char *const TAG = "thawmostat";
+                      const uint32_t now = millis();
+                      // Who sent it? Sensors are remembered by long address. Until
+                      // that is known, the short one stands in for it.
+                      uint64_t who = 0;
+                      uint16_t short_addr = 0xFFFF;
+                      if (x.src_address.addr_mode == EZB_ADDR_MODE_EXT) {
+                        who = x.src_address.u.extended_addr.u64;
+                      } else {
+                        short_addr = x.src_address.u.short_addr;
+                      }
+                      // Answers to our own address requests. Written by the Zigbee
+                      // task, so only touched while holding its lock.
+                      static uint16_t told_short[8];
+                      static uint64_t told_long[8];
+                      static int told_next = 0;
+                      // The long address behind a short one, or 0. Needs the lock.
+                      static auto long_of = [](uint16_t addr) -> uint64_t {
+                        ezb_extaddr_t ext = {};
+                        if (ezb_address_extended_by_short(addr, &ext) == EZB_ERR_NONE && ext.u64 != 0) return ext.u64;
+                        for (int i = 0; i < 8; i++)
+                          if (told_long[i] != 0 && told_short[i] == addr) return told_long[i];
+                        return 0;
+                      };
+                      if (esp_zigbee_lock_acquire(pdMS_TO_TICKS(100))) {
+                        if (who == 0) who = long_of(short_addr);
+                        if (who == 0) {
+                          // The stack doesn't know it (this can happen after a
+                          // restart), so ask the sensor. It has just reported,
+                          // so it should be awake to answer.
+                          ezb_zdo_ieee_addr_req_t req = {};
+                          req.dst_nwk_addr = short_addr;
+                          req.field.nwk_addr_of_interest = short_addr;
+                          req.field.request_type = ZDO_ADDR_REQUEST_TYPE_SINGLE_DEVICE;
+                          req.cb = [](const ezb_zdo_ieee_addr_req_result_t *r, void *) {
+                            if (r->error != EZB_ERR_NONE || r->rsp == nullptr) return;
+                            if (r->rsp->status != EZB_ZDP_STATUS_SUCCESS) return;
+                            told_short[told_next] = r->rsp->nwk_addr_remote_dev;
+                            told_long[told_next] = r->rsp->ieee_addr_remote_dev.u64;
+                            told_next = (told_next + 1) % 8;
+                          };
+                          ezb_zdo_ieee_addr_req(&req);
+                        }
+                        // Any entry still under a short address, whoever sent this
+                        // report: once its long address is known it takes that,
+                        // keeping its reading and any fault. If the sensor is
+                        // already listed, the extra entry goes.
+                        for (int i = 0; i < 8; i++) {
+                          if (id(s_id)[i] == 0 || id(s_id)[i] > 0xFFFF) continue;
+                          const uint16_t stand_in = (uint16_t) id(s_id)[i];
+                          const uint64_t real = stand_in == short_addr ? who : long_of(stand_in);
+                          if (real == 0) continue;
+                          bool listed = false;
+                          for (int j = 0; j < 8; j++)
+                            if (id(s_id)[j] == real && id(s_ep)[j] == id(s_ep)[i]) listed = true;
+                          ESP_LOGI(TAG, "sensor %04x: long address is %08x%08x%s", (unsigned) stand_in,
+                                   (unsigned) (real >> 32), (unsigned) real, listed ? ", already listed" : "");
+                          id(s_id)[i] = listed ? 0 : real;
+                        }
+                        esp_zigbee_lock_release();
+                      }
+                      if (who == 0) {
+                        who = short_addr;
+                        for (int i = 0; i < 8; i++)
+                          if (id(s_id)[i] != 0 && id(s_short)[i] == short_addr && id(s_ep)[i] == x.src_endpoint)
+                            who = id(s_id)[i];
+                      }
+                      int slot = -1, spare = 0;
+                      for (int i = 0; i < 8; i++) {
+                        if (id(s_id)[i] == who && id(s_ep)[i] == x.src_endpoint) slot = i;
+                        if (id(s_id)[spare] != 0 && (id(s_id)[i] == 0 || now - id(s_seen)[i] > now - id(s_seen)[spare]))
+                          spare = i;
+                      }
+                      const unsigned hi = (unsigned) (who >> 32), lo = (unsigned) who;
+
+                      // Outside -40..60 C (which includes "no reading") is a fault. It
+                      // does not refresh the sensor, so the sensor ages out normally.
+                      if (x.value < -4000 || x.value > 6000) {
+                        static uint32_t warned_at = 0;
+                        if (slot >= 0 ? !id(s_bad)[slot] : warned_at == 0 || now - warned_at >= 600000) {
+                          warned_at = now;
+                          ESP_LOGW(TAG, "sensor %08x%08x: implausible reading %.1f C ignored", hi, lo, x.value / 100.0f);
+                        }
+                        if (slot >= 0) id(s_bad)[slot] = true;
+                        return;
+                      }
+
+                      if (slot < 0) {
+                        slot = spare;
+                        id(s_count)[slot] = 0;
+                        ESP_LOGI(TAG, "sensor %08x%08x endpoint %u: discovered at %.1f C", hi, lo,
+                                 (unsigned) x.src_endpoint, x.value / 100.0f);
+                      } else if (id(s_stage)[slot] > 0 || id(s_bad)[slot]) {
+                        ESP_LOGI(TAG, "sensor %08x%08x: reporting again", hi, lo);
+                      }
+                      id(s_id)[slot] = who;
+                      id(s_ep)[slot] = x.src_endpoint;
+                      id(s_short)[slot] = short_addr;
+                      id(s_temp)[slot] = x.value / 100.0f;
+                      id(s_seen)[slot] = now;
+                      if (id(s_count)[slot] < 255) id(s_count)[slot]++;
+                      id(s_stage)[slot] = 0;
+                      id(s_bad)[slot] = false;
+                      id(led_reading) = 2;  // brief cyan flash
+                      ESP_LOGD(TAG, "sensor %08x%08x: %.1f C", hi, lo, x.value / 100.0f);
+        - id: ON_OFF                      # what gets bound to the outlets
+          role: Client
+          attributes:
+            - attribute_id: 0x0000        # state reported back by an outlet
+              id: z_outlet_in
+              type: BOOL
+              on_report:
+                then:
+                  - lambda: |-
+                      uint16_t addr = 0xFFFF;
+                      if (x.src_address.addr_mode == EZB_ADDR_MODE_SHORT) {
+                        addr = x.src_address.u.short_addr;
+                      } else if (esp_zigbee_lock_acquire(pdMS_TO_TICKS(100))) {
+                        ezb_address_short_by_extended(&x.src_address.u.extended_addr, &addr);
+                        esp_zigbee_lock_release();
+                      }
+                      if (addr == 0xFFFF) return;
+                      const uint32_t now = millis();
+                      const uint32_t key = ((uint32_t) addr << 8) | x.src_endpoint;
+                      int slot = 0;
+                      for (int i = 0; i < 16; i++) {
+                        if (id(fb_key)[i] == key) { slot = i; break; }
+                        if (now - id(fb_at)[i] > now - id(fb_at)[slot]) slot = i;
+                        if (id(fb_key)[i] == 0) slot = i;
+                      }
+                      id(fb_key)[slot] = key;
+                      id(fb_on)[slot] = x.value;
+                      id(fb_at)[slot] = now;
+                      id(fb_new)[slot] = true;
+                      ESP_LOGD("thawmostat", "outlet 0x%04x endpoint %u reports %s", addr, (unsigned) x.src_endpoint,
+                               x.value ? "ON" : "OFF");
+        - id: BINARY_INPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Heat demand"
+            - attribute_id: 0x0055
+              id: z_heating
+              type: BOOL
+              value: false
+              report: force
+        - id: BINARY_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Thermostat enabled"
+            - attribute_id: 0x0055
+              id: z_enabled
+              type: BOOL
+              access: READ_WRITE
+              value: true
+              report: true
+              on_value:
+                then:
+                  - lambda: id(enabled) = x;
+        - id: ANALOG_OUTPUT
+          attributes:
+            - attribute_id: 0x001C        # name
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Heat on at or below"
+            - attribute_id: 0x0045        # minimum
+              type: SINGLE
+              access: READ_ONLY
+              value: 0
+            - attribute_id: 0x0041        # maximum
+              type: SINGLE
+              access: READ_ONLY
+              value: 15
+            - attribute_id: 0x006A        # step
+              type: SINGLE
+              access: READ_ONLY
+              value: 0.5
+            - attribute_id: 0x0075        # units: degrees C
+              type: ENUM16
+              access: READ_ONLY
+              value: 62
+            - attribute_id: 0x0100        # application type: analog output, temperature
+              type: UINT32
+              access: READ_ONLY
+              value: 0x0100FFFF
+            - attribute_id: 0x0055
+              id: z_on
+              type: SINGLE
+              access: READ_WRITE
+              value: ${default_on_c}
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      if (std::isfinite(x)) id(on_c) = x;
+                      id(apply_settings).execute();
+                      id(z_on).set_attr(id(on_c));
+                      if (x != id(on_c)) id(z_on).report();  // the value was adjusted
+
+    # ---- endpoint 2 ----------------------------------------------------
+    - num: 2
+      device_type: SIMPLE_SENSOR
+      clusters:
+        - id: BINARY_INPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Sensor problem"
+            - attribute_id: 0x0055
+              id: z_problem
+              type: BOOL
+              value: false
+              report: force
+        - id: BINARY_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Heat if sensors lost"
+            - attribute_id: 0x0055
+              id: z_heat_if_lost
+              type: BOOL
+              access: READ_WRITE
+              value: true
+              report: true
+              on_value:
+                then:
+                  - lambda: id(heat_if_lost) = x;
+        - id: ANALOG_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Heat off at or above"
+            - attribute_id: 0x0045
+              type: SINGLE
+              access: READ_ONLY
+              value: 0
+            - attribute_id: 0x0041
+              type: SINGLE
+              access: READ_ONLY
+              value: 15
+            - attribute_id: 0x006A
+              type: SINGLE
+              access: READ_ONLY
+              value: 0.5
+            - attribute_id: 0x0075
+              type: ENUM16
+              access: READ_ONLY
+              value: 62
+            - attribute_id: 0x0100
+              type: UINT32
+              access: READ_ONLY
+              value: 0x0100FFFF
+            - attribute_id: 0x0055
+              id: z_off
+              type: SINGLE
+              access: READ_WRITE
+              value: ${default_off_c}
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      if (std::isfinite(x)) id(off_c) = x;
+                      id(apply_settings).execute();
+                      id(z_off).set_attr(id(off_c));
+                      if (x != id(off_c)) id(z_off).report();
+
+    # ---- endpoint 3 ----------------------------------------------------
+    - num: 3
+      device_type: SIMPLE_SENSOR
+      clusters:
+        - id: BINARY_INPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Outlets confirmed on"
+            - attribute_id: 0x0055
+              id: z_confirmed
+              type: BOOL
+              value: false
+              report: force
+        - id: BINARY_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Test outlets"
+            - attribute_id: 0x0055
+              id: z_test
+              type: BOOL
+              access: READ_WRITE
+              value: false
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      id(test_until) = millis() + 120000;
+                      id(testing) = x;
+        - id: ANALOG_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Sensor timeout"
+            - attribute_id: 0x0045
+              type: SINGLE
+              access: READ_ONLY
+              value: 5
+            - attribute_id: 0x0041
+              type: SINGLE
+              access: READ_ONLY
+              value: 1440
+            - attribute_id: 0x006A
+              type: SINGLE
+              access: READ_ONLY
+              value: 1
+            - attribute_id: 0x0075        # units: minutes
+              type: ENUM16
+              access: READ_ONLY
+              value: 72
+            - attribute_id: 0x0055
+              id: z_timeout
+              type: SINGLE
+              access: READ_WRITE
+              value: ${default_sensor_timeout}
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      if (std::isfinite(x)) id(sensor_timeout) = x;
+                      id(apply_settings).execute();
+                      id(z_timeout).set_attr(id(sensor_timeout));
+                      if (x != id(sensor_timeout)) id(z_timeout).report();
+
+    # ---- endpoint 4 ----------------------------------------------------
+    - num: 4
+      device_type: SIMPLE_SENSOR
+      clusters:
+        - id: BINARY_INPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Outlet problem"
+            - attribute_id: 0x0055
+              id: z_outlet_problem
+              type: BOOL
+              value: false
+              report: force
+        - id: BINARY_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Wireless update"
+            - attribute_id: 0x0055
+              id: z_update
+              type: BOOL
+              access: READ_WRITE
+              value: false
+              report: true
+              on_value:
+                then:
+                  - lambda: if (x) id(wireless_update).execute();
+        - id: ANALOG_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Outlet safety timer"
+            - attribute_id: 0x0045
+              type: SINGLE
+              access: READ_ONLY
+              value: 0
+            - attribute_id: 0x0041
+              type: SINGLE
+              access: READ_ONLY
+              value: 105
+            - attribute_id: 0x006A
+              type: SINGLE
+              access: READ_ONLY
+              value: 1
+            - attribute_id: 0x0075
+              type: ENUM16
+              access: READ_ONLY
+              value: 72
+            - attribute_id: 0x0055
+              id: z_safety
+              type: SINGLE
+              access: READ_WRITE
+              value: ${default_safety_off}
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      if (std::isfinite(x)) id(safety_off) = x;
+                      id(apply_settings).execute();
+                      id(z_safety).set_attr(id(safety_off));
+                      if (x != id(safety_off)) id(z_safety).report();
+
+    # ---- endpoint 5 ----------------------------------------------------
+    - num: 5
+      device_type: SIMPLE_SENSOR
+      clusters:
+        - id: ANALOG_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "LED brightness"
+            - attribute_id: 0x0045
+              type: SINGLE
+              access: READ_ONLY
+              value: 0
+            - attribute_id: 0x0041
+              type: SINGLE
+              access: READ_ONLY
+              value: 100
+            - attribute_id: 0x006A
+              type: SINGLE
+              access: READ_ONLY
+              value: 1
+            - attribute_id: 0x0075        # units: percent
+              type: ENUM16
+              access: READ_ONLY
+              value: 98
+            - attribute_id: 0x0055
+              id: z_led
+              type: SINGLE
+              access: READ_WRITE
+              value: ${default_led}
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      if (std::isfinite(x)) id(led_percent) = x;
+                      id(apply_settings).execute();
+                      id(z_led).set_attr(id(led_percent));
+                      if (x != id(led_percent)) id(z_led).report();
+
+    # ---- endpoint 6 ----------------------------------------------------
+    - num: 6
+      device_type: SIMPLE_SENSOR
+      clusters:
+        - id: ANALOG_OUTPUT
+          attributes:
+            - attribute_id: 0x001C
+              type: STRING
+              access: READ_ONLY
+              max_length: 0
+              value: "Sensor warning"
+            - attribute_id: 0x0045
+              type: SINGLE
+              access: READ_ONLY
+              value: 5
+            - attribute_id: 0x0041
+              type: SINGLE
+              access: READ_ONLY
+              value: 1440
+            - attribute_id: 0x006A
+              type: SINGLE
+              access: READ_ONLY
+              value: 1
+            - attribute_id: 0x0075
+              type: ENUM16
+              access: READ_ONLY
+              value: 72
+            - attribute_id: 0x0055
+              id: z_warning
+              type: SINGLE
+              access: READ_WRITE
+              value: ${default_sensor_warning}
+              report: true
+              on_value:
+                then:
+                  - lambda: |-
+                      if (std::isfinite(x)) id(sensor_warning) = x;
+                      id(apply_settings).execute();
+                      id(z_warning).set_attr(id(sensor_warning));
+                      if (x != id(sensor_warning)) id(z_warning).report();
+
+script:
+  # Brings every setting into range, whether it was restored or just written.
+  # The ON threshold is never moved to satisfy the OFF threshold.
+  - id: apply_settings
+    then:
+      - lambda: |-
+          auto fix = [](float v, float lo, float hi, float scale, float fallback) {
+            if (!std::isfinite(v)) v = fallback;
+            return clamp(std::round(v * scale) / scale, lo, hi);
+          };
+          id(on_c) = fix(id(on_c), 0.0f, 14.5f, 10, ${default_on_c});
+          const float off = fix(id(off_c), id(on_c) + 0.5f, 15.0f, 10, ${default_off_c});
+          if (off != id(off_c)) {
+            id(off_c) = off;
+            id(z_off).set_attr(off);
+            id(z_off).report();
+          }
+          id(sensor_timeout) = fix(id(sensor_timeout), 5, 1440, 1, ${default_sensor_timeout});
+          const float warning = fix(id(sensor_warning), 5, id(sensor_timeout), 1, ${default_sensor_warning});
+          if (warning != id(sensor_warning)) {
+            id(sensor_warning) = warning;
+            id(z_warning).set_attr(warning);
+            id(z_warning).report();
+          }
+          // 0 = no timer. Otherwise at least three 5-minute renewals.
+          if (!std::isfinite(id(safety_off))) id(safety_off) = ${default_safety_off};
+          id(safety_off) = id(safety_off) <= 0 ? 0.0f : clamp(std::round(id(safety_off)), 15.0f, 105.0f);
+          id(led_percent) = fix(id(led_percent), 0, 100, 1, ${default_led});
+
+  # Restarts the board in safe mode. Without Wi-Fi saved there is no point: the
+  # details are entered by USB first (see "Wi-Fi setup" below).
+  - id: wireless_update
+    mode: single
+    then:
+      - if:
+          condition:
+            lambda: return id(wifi_saved);
+          then:
+            - lambda: |-
+                ESP_LOGW("thawmostat", "wireless update: on Wi-Fi for up to 10 minutes, the thermostat pauses");
+                id(testing) = false;
+            # time to answer the hub, and to end an outlet test
+            - delay: 3s
+            # The light keeps its last color, so leave it on cyan.
+            - lambda: |-
+                id(updating) = true;
+                auto call = id(status_led).make_call();
+                call.set_transition_length(0);
+                call.set_save(false);
+                call.set_state(true);
+                call.set_brightness(std::max(id(led_percent), 10.0f) / 100.0f);
+                call.set_rgb(0, 1, 1);
+                call.perform();
+            - delay: 200ms
+            - lambda: id(update_mode).restart_in_safe_mode();
+          else:
+            - lambda: |-
+                ESP_LOGW("thawmostat", "wireless update: no Wi-Fi saved, connect the board to a computer to enter it");
+            - delay: 1s
+            - lambda: |-
+                id(z_update).set_attr(false);
+                id(z_update).report();
+
+  # Switches the outlets off, then forgets the network. Leaving erases the
+  # bindings, so afterwards nothing here could switch them off any more.
+  - id: leave_network
+    mode: single
+    then:
+      - lambda: |-
+          ESP_LOGW("thawmostat", "leaving the network: switching the outlets off first");
+          id(testing) = false;
+          id(outlets_off) = false;
+          id(leaving) = true;
+      - delay: 6s
+      # Up to 16 outlets, one a second, and time for a retry. Then leave anyway.
+      - wait_until:
+          condition:
+            lambda: return id(outlets_off);
+          timeout: 24s
+      - lambda: |-
+          if (!id(outlets_off)) ESP_LOGW("thawmostat", "not every outlet could be switched off; check them");
+          ESP_LOGW("thawmostat", "forgetting the network and restarting");
+      - delay: 200ms
+      - zigbee.reset: zb
+      # The reset restarts the board. If it ever does not, resume control.
+      - delay: 10s
+      - lambda: id(leaving) = false;
+
+globals:
+  # settings, saved across restarts
+  - { id: on_c, type: float, restore_value: true, initial_value: "${default_on_c}" }
+  - { id: off_c, type: float, restore_value: true, initial_value: "${default_off_c}" }
+  - { id: sensor_warning, type: float, restore_value: true, initial_value: "${default_sensor_warning}" }
+  - { id: sensor_timeout, type: float, restore_value: true, initial_value: "${default_sensor_timeout}" }
+  - { id: safety_off, type: float, restore_value: true, initial_value: "${default_safety_off}" }
+  - { id: led_percent, type: float, restore_value: true, initial_value: "${default_led}" }
+  - { id: enabled, type: bool, restore_value: true, initial_value: "true" }
+  - { id: heat_if_lost, type: bool, restore_value: true, initial_value: "true" }
+  # state
+  - { id: heat_demand, type: bool, restore_value: true, initial_value: "false" }
+  - { id: sensors_known, type: int, restore_value: true, initial_value: "0" }
+  - { id: testing, type: bool, initial_value: "false" }
+  - { id: loop_priority, type: int, initial_value: "1" }
+  - { id: test_until, type: uint32_t, initial_value: "0" }
+  - { id: leaving, type: bool, initial_value: "false" }      # about to forget the network
+  - { id: outlets_off, type: bool, initial_value: "false" }  # and ready to do so
+  - { id: wifi_saved, type: bool, restore_value: true, initial_value: "false" }
+  - { id: wifi_failed, type: bool, initial_value: "false" }  # the saved Wi-Fi could not be joined
+  - { id: wifi_setup, type: bool, initial_value: "false" }   # waiting for Wi-Fi details
+  - { id: updating, type: bool, initial_value: "false" }     # about to restart on Wi-Fi
+  - { id: led_state, type: int, initial_value: "0" }
+  - { id: led_warning, type: int, initial_value: "0" }
+  - { id: led_reading, type: int, initial_value: "0" }  # ticks of cyan left
+  # sensors that have reported (slot free when s_id is 0)
+  - { id: s_id, type: "std::array<uint64_t, 8>" }
+  - { id: s_ep, type: "std::array<uint8_t, 8>" }
+  - { id: s_short, type: "std::array<uint16_t, 8>" }
+  - { id: s_temp, type: "std::array<float, 8>" }
+  - { id: s_seen, type: "std::array<uint32_t, 8>" }
+  - { id: s_count, type: "std::array<uint8_t, 8>" }  # reports heard, up to 255
+  - { id: s_stage, type: "std::array<uint8_t, 8>" }  # 0 ok, 1 overdue, 2 timed out
+  - { id: s_bad, type: "std::array<bool, 8>" }
+  # latest state reported by outlets, keyed by short address and endpoint
+  - { id: fb_key, type: "std::array<uint32_t, 16>" }
+  - { id: fb_at, type: "std::array<uint32_t, 16>" }
+  - { id: fb_on, type: "std::array<bool, 16>" }
+  - { id: fb_new, type: "std::array<bool, 16>" }
+
+interval:
+  # ---------------- thermostat and outlets, once a second ----------------
+  - interval: 1s
+    then:
+      - lambda: |-
+          static const char *const TAG = "thawmostat";
+          static constexpr uint32_t REFRESH_MS = 5 * 60000UL;     // confirmed outlets
+          static constexpr uint32_t FEEDBACK_MS = 2 * 3600000UL;  // trust a report this long
+          static constexpr uint32_t DAY_MS = 24 * 3600000UL;
+
+          // One entry per thing endpoint 1's On/Off is bound to.
+          struct Target {
+            bool group;
+            uint16_t group_id;
+            uint64_t ieee;
+            uint8_t ep;
+            uint16_t addr;     // short address, 0xFFFF = not known yet
+            bool hub;          // the coordinator itself: not an outlet
+            int8_t desired;    // 0 off, 1 on, 2 on for a test only, -1 unset
+            int8_t sent;       // last state the stack accepted for sending, -1 none
+            int8_t reported;   // what the outlet itself last said, -1 nothing
+            bool failed;       // the last command was not delivered
+            bool wrong;        // it reports the opposite of what was sent
+            bool bound;        // it accepted our request to report its state
+            bool armed;
+            bool corrected;    // a mismatch has already hurried a resend
+            bool sought;       // waited for its address; "tries" counted lookups
+            bool timed;        // it has switched on from the timed On alone
+            bool plain_sent;   // a plain On was sent since the last on/off change
+            uint8_t misses;    // sends not yet confirmed by a report
+            uint8_t refused;   // sends the stack refused, in a row
+            uint8_t tries;     // attempts since "desired" last changed
+            uint8_t binds;     // report requests made
+            uint32_t sent_at;  // last attempt
+            uint32_t wait;     // next attempt this long after it (0 = now)
+            uint32_t reported_at, wrong_since, armed_at, corrected_at;
+          };
+          static Target live[16], next[16], gone[16];
+          static int n_live = 0, n_next = 0, n_gone = 0, cursor = 0;
+          static int n_outlets = 0, n_trouble = 0, n_confirmed = 0, n_over = 0;
+          static bool have_table = false, too_many = false;
+          static ezb_zdo_nwk_mgmt_bind_req_t table_req = {};
+          static uint32_t table_at = 0;
+          static bool table_asked = false;
+          static bool output = false, settled = false, lost = false;
+          static bool up_a_minute = false, up_a_day = false;
+          static uint32_t heard_at = millis();
+
+          const uint32_t now = millis();
+          const uint32_t timeout = (uint32_t) id(sensor_timeout) * 60000UL;
+          const uint32_t warning = (uint32_t) id(sensor_warning) * 60000UL;
+          if (now >= 60000) up_a_minute = true;  // latched, so the clock may wrap
+          if (now >= DAY_MS) up_a_day = true;
+          if (now >= timeout) settled = true;    // every sensor has had time to report
+
+          // ---- sensors ----
+          float coldest = NAN;
+          int fresh = 0, quiet = 0, faulty = 0, held = 0, sure = 0, doubtful = 0;
+          uint32_t youngest = UINT32_MAX;  // age of the latest reading
+          for (int i = 0; i < 8; i++) {
+            if (id(s_id)[i] == 0) continue;
+            const uint32_t age = now - id(s_seen)[i];
+            const unsigned hi = (unsigned) (id(s_id)[i] >> 32), lo = (unsigned) id(s_id)[i];
+            // A sensor can change its short address, for instance after a
+            // restart. That leaves an entry under the old one: heard once or
+            // twice, while another sensor has been heard since. Drop it when it goes
+            // quiet, instead of raising an alarm. If it was a sensor of its own, the
+            // count below still notices.
+            const bool certain = id(s_id)[i] > 0xFFFF || id(s_count)[i] >= 3;
+            bool doubt = false;
+            for (int j = 0; j < 8 && !certain; j++)
+              if ((id(s_id)[j] > 0xFFFF || id(s_count)[j] >= 3) && id(s_ep)[j] == id(s_ep)[i] &&
+                  id(s_id)[j] != 0 && now - id(s_seen)[j] < age)
+                doubt = true;
+            if (doubt && age >= warning) {
+              ESP_LOGI(TAG, "sensor %04x: dropped, it seems to have a new address", lo);
+              id(s_id)[i] = 0;
+              continue;
+            }
+            if (age >= DAY_MS) {  // silent for a day: taken away, forget it
+              ESP_LOGI(TAG, "sensor %08x%08x: silent for a day, forgotten", hi, lo);
+              id(s_id)[i] = 0;
+              if (id(sensors_known) > 0) id(sensors_known)--;
+              continue;
+            }
+            held++;
+            if (certain) sure++;
+            const uint8_t stage = age >= timeout ? 2 : age >= warning ? 1 : 0;
+            if (stage > id(s_stage)[i])
+              ESP_LOGW(TAG, "sensor %08x%08x: %s, last heard %u min ago", hi, lo,
+                       stage == 2 ? "timed out" : "overdue", (unsigned) (age / 60000));
+            id(s_stage)[i] = stage;
+            if (id(s_bad)[i]) faulty++;
+            if (stage > 0) quiet++;
+            if (stage == 2) continue;
+            fresh++;
+            if (doubt) doubtful++;
+            youngest = std::min(youngest, age);
+            if (std::isnan(coldest) || id(s_temp)[i] < coldest) coldest = id(s_temp)[i];
+          }
+          // Remember how many sensors there are, so one that never comes back
+          // after a restart is still noticed. Entries that may be a second name
+          // for the same sensor do not count.
+          if (sure > id(sensors_known) || up_a_day) id(sensors_known) = sure;
+          // Say so once the warning time has passed since the start. With none
+          // known yet, at least one is expected. After a day the count above is
+          // brought up to date, so a sensor taken away on purpose is forgotten.
+          const int expected = std::max<int>(id(sensors_known), 1);
+          const bool missing = (now >= warning || up_a_day) && held < expected;
+          static bool was_missing = false;
+          if (missing && !was_missing)
+            ESP_LOGW(TAG, "sensor missing: %d heard since the start, expected %d; try refitting its battery", held,
+                     expected);
+          was_missing = missing;
+
+          // ---- thermostat ----
+          bool heat = id(heat_demand);
+          if (fresh > 0) {
+            heard_at = now - youngest;
+            if (lost) ESP_LOGI(TAG, "temperature readings are back");
+            lost = false;
+            if (coldest <= id(on_c)) {
+              heat = true;
+            } else if (coldest >= id(off_c) && (settled || fresh - doubtful >= id(sensors_known))) {
+              heat = false;  // not until the sensors we had before a restart are back
+            }
+          } else if (!lost && now - heard_at >= timeout) {
+            lost = true;
+            ESP_LOGW(TAG, "no temperature from any sensor: heat %s", id(heat_if_lost) ? "ON" : "OFF");
+          }
+          if (lost) heat = id(heat_if_lost);
+          id(heat_demand) = heat;
+
+          // Say what a threshold change did, since often it rightly does nothing.
+          static float seen_on = NAN, seen_off = NAN;
+          if (id(on_c) != seen_on || id(off_c) != seen_off) {
+            seen_on = id(on_c);
+            seen_off = id(off_c);
+            ESP_LOGI(TAG, "thresholds: on at %.1f, off at %.1f C; heat %s%s", seen_on, seen_off, heat ? "ON" : "OFF",
+                     coldest > seen_on && coldest < seen_off ? " (the temperature is between them: no change)" : "");
+          }
+
+          // The other settings, at start and whenever one is changed.
+          static char seen_settings[160] = "";
+          char settings[160];
+          snprintf(settings, sizeof(settings),
+                   "thermostat %s, heat if sensors lost %s, safety timer %d min, sensor warning %d min, "
+                   "sensor timeout %d min, LED %d%%",
+                   id(enabled) ? "on" : "off", id(heat_if_lost) ? "on" : "off", (int) id(safety_off),
+                   (int) id(sensor_warning), (int) id(sensor_timeout), (int) id(led_percent));
+          if (strcmp(settings, seen_settings) != 0) {
+            strcpy(seen_settings, settings);
+            ESP_LOGI(TAG, "settings: %s", settings);
+          }
+
+          if (id(testing) && (int32_t) (now - id(test_until)) >= 0) id(testing) = false;
+          const bool test_only = id(testing) && !(id(enabled) && heat);
+          const bool want = !id(leaving) && (id(testing) || (id(enabled) && heat));
+          if (want != output)
+            ESP_LOGI(TAG, "outlets %s (%s; coldest %.1f C, on at %.1f, off at %.1f)", want ? "ON" : "OFF",
+                     id(leaving) ? "leaving the network" : id(testing) ? "test" : !id(enabled) ? "disabled"
+                     : lost ? "sensors lost" : "temperature",
+                     coldest, id(on_c), id(off_c));
+          output = want;
+
+          // ---- outlets ----
+          const bool joined = id(zb).is_connected();
+          bool commissioned = joined;
+          // After a restart with the coordinator away, "joined" may never come.
+          // A device that already has a network carries on after a minute.
+          if ((joined || up_a_minute || id(leaving)) && esp_zigbee_lock_acquire(pdMS_TO_TICKS(200))) {
+            commissioned = joined || !ezb_bdb_is_factory_new();
+            if (!commissioned) id(outlets_off) = true;  // no network, so no outlets
+            if (commissioned) {
+              // Ask ourselves for the binding table every 30 s. This callback
+              // runs in the Zigbee task, which holds the same lock.
+              if (!table_asked || now - table_at >= 30000) {
+                table_asked = true;
+                table_at = now;
+                n_next = 0;
+                n_over = 0;
+                table_req.dst_nwk_addr = ezb_get_short_address();
+                table_req.field.start_index = 0;
+                table_req.cb = [](const ezb_zdo_nwk_mgmt_bind_req_result_t *r, void *) {
+                  if (r->error != EZB_ERR_NONE || r->rsp == nullptr || r->rsp->status != EZB_ZDP_STATUS_SUCCESS) return;
+                  for (int i = 0; i < r->rsp->binding_table_list_count; i++) {
+                    const auto &e = r->rsp->binding_table_list[i];
+                    if (e.src_ep != 1 || e.cluster_id != 0x0006) continue;
+                    Target t = {};
+                    t.addr = 0xFFFF;
+                    t.desired = t.sent = t.reported = -1;
+                    if (e.dst_addr_mode == EZB_APS_ADDR_MODE_16_GROUP_ENDP_NOT_PRESENT) {
+                      t.group = true;
+                      t.group_id = e.dst_addr.short_addr;
+                    } else if (e.dst_addr_mode == EZB_APS_ADDR_MODE_64_ENDP_PRESENT) {
+                      // The coordinator (address 0) is not an outlet and must
+                      // not take one of the places.
+                      ezb_shortaddr_t at = 0xFFFF;
+                      if (ezb_address_short_by_extended(&e.dst_addr.extended_addr, &at) == EZB_ERR_NONE && at == 0x0000)
+                        continue;
+                      t.ieee = e.dst_addr.extended_addr.u64;
+                      t.ep = e.dst_ep;
+                    } else {
+                      continue;
+                    }
+                    if (n_next < 16) {
+                      next[n_next++] = t;
+                    } else {
+                      n_over++;
+                    }
+                  }
+                  const int done = r->rsp->start_index + r->rsp->binding_table_list_count;
+                  if (r->rsp->binding_table_list_count > 0 && done < r->rsp->binding_table_entries) {
+                    table_req.field.start_index = done;
+                    ezb_zdo_nwk_mgmt_bind_req(&table_req);
+                    return;
+                  }
+                  // Complete: keep what we know, note what was added or removed.
+                  auto same = [](const Target &a, const Target &b) {
+                    return a.group == b.group && a.group_id == b.group_id && a.ieee == b.ieee && a.ep == b.ep;
+                  };
+                  auto name = [](const Target &t) { return t.group ? (uint64_t) t.group_id : t.ieee; };
+                  bool changed = false;
+                  for (int i = 0; i < n_live; i++) {
+                    int j = 0;
+                    while (j < n_next && !same(live[i], next[j])) j++;
+                    if (j < n_next) continue;
+                    if (live[i].hub) continue;  // the coordinator: nothing changed
+                    changed = true;
+                    ESP_LOGI("thawmostat", "binding removed: %s %08x%08x endpoint %u",
+                             live[i].group ? "group" : "outlet",
+                             (unsigned) (name(live[i]) >> 32), (unsigned) name(live[i]), (unsigned) live[i].ep);
+                    if (n_gone < 16) {
+                      gone[n_gone] = live[i];
+                      gone[n_gone].tries = 0;
+                      gone[n_gone++].wait = 0;
+                    }
+                  }
+                  for (int j = 0; j < n_next; j++) {
+                    bool known = false;
+                    for (int i = 0; i < n_live; i++)
+                      if (same(live[i], next[j])) {
+                        next[j] = live[i];
+                        known = true;
+                      }
+                    if (known) continue;
+                    changed = true;
+                    ESP_LOGI("thawmostat", "binding found: %s %08x%08x endpoint %u", next[j].group ? "group" : "device",
+                             (unsigned) (name(next[j]) >> 32), (unsigned) name(next[j]), (unsigned) next[j].ep);
+                    for (int i = 0; i < n_gone; i++)  // bound again before we switched it off
+                      if (same(gone[i], next[j])) gone[i--] = gone[--n_gone];
+                  }
+                  for (int j = 0; j < n_next; j++) {
+                    live[j] = next[j];
+                    if (changed) live[j].wait = 0;  // state everyone again
+                  }
+                  n_live = n_next;
+                  if (n_over > 0 && !too_many)
+                    ESP_LOGW("thawmostat", "more than 16 outlet bindings: %d ignored", n_over);
+                  too_many = n_over > 0;
+                  have_table = true;
+                };
+                ezb_zdo_nwk_mgmt_bind_req(&table_req);
+              }
+
+              static auto key = [](const Target &t) { return ((uint32_t) t.addr << 8) | t.ep; };
+
+              static auto locate = [](Target &t) -> bool {
+                if (t.group) return true;
+                ezb_extaddr_t ext = {};
+                ext.u64 = t.ieee;
+                ezb_shortaddr_t known = 0xFFFF;
+                if (ezb_address_short_by_extended(&ext, &known) == EZB_ERR_NONE && known < 0xFFF8) t.addr = known;
+                return t.addr != 0xFFFF;
+              };
+
+              static auto ask_address = [](const Target &t) {
+                ezb_zdo_nwk_addr_req_t req = {};
+                req.dst_nwk_addr = 0xFFFD;
+                req.field.ieee_addr_of_interest.u64 = t.ieee;
+                req.field.request_type = ZDO_ADDR_REQUEST_TYPE_SINGLE_DEVICE;
+                req.cb = [](const ezb_zdo_nwk_addr_req_result_t *r, void *) {
+                  if (r->error != EZB_ERR_NONE || r->rsp == nullptr || r->rsp->status != EZB_ZDP_STATUS_SUCCESS) return;
+                  for (int i = 0; i < n_live; i++)
+                    if (!live[i].group && live[i].ieee == r->rsp->ieee_addr_remote_dev.u64) {
+                      if (live[i].addr == 0xFFFF) live[i].wait = 0;
+                      live[i].addr = r->rsp->nwk_addr_remote_dev;
+                    }
+                };
+                ezb_zdo_nwk_addr_req(&req);
+              };
+
+              // Ask the outlet to report its On/Off state to us, or stop doing so.
+              static auto feedback_binding = [](const Target &t, bool add) {
+                ezb_zdo_bind_req_t req = {};
+                req.dst_nwk_addr = t.addr;
+                req.field.src_addr.u64 = t.ieee;
+                req.field.src_ep = t.ep;
+                req.field.cluster_id = 0x0006;
+                req.field.dst_addr_mode = 3;  // long address and endpoint
+                ezb_get_extended_address(&req.field.dst_addr.extended_addr);
+                req.field.dst_ep = 1;
+                req.user_ctx = (void *) (uintptr_t) key(t);
+                req.cb = [](const ezb_zdp_bind_req_result_t *r, void *ctx) {
+                  if (r->error != EZB_ERR_NONE || r->rsp == nullptr) return;
+                  for (int i = 0; i < n_live; i++)
+                    if (!live[i].group && key(live[i]) == (uint32_t) (uintptr_t) ctx && !live[i].bound) {
+                      live[i].bound = r->rsp->status == EZB_ZDP_STATUS_SUCCESS;
+                      ESP_LOGI("thawmostat", "outlet 0x%04x endpoint %u: %s", live[i].addr, (unsigned) live[i].ep,
+                               live[i].bound ? "will report its state" : "cannot be asked to report its state");
+                    }
+                };
+                if (add) {
+                  ezb_zdo_bind_req(&req);
+                } else {
+                  req.cb = nullptr;
+                  ezb_zdo_unbind_req(&req);
+                }
+              };
+
+              // Send one state to one target. False = the stack refused it.
+              static auto transmit = [](const Target &t, bool on, bool plain_on, uint16_t timer_s) -> bool {
+                ezb_address_t dst = {};
+                if (t.group) {
+                  dst.addr_mode = EZB_ADDR_MODE_GROUP;
+                  dst.u.group_addr.group = t.group_id;
+                  dst.u.group_addr.bcast = 0xFFFD;
+                } else {
+                  ezb_address_set_short(&dst, t.addr);
+                }
+
+                // ThirdReality's own timers (cluster 0xFF03). Others ignore this.
+                uint16_t never = 0, off_after = timer_s;
+                ezb_zcl_attribute_t timers[2] = {};
+                timers[0].id = 0x0002;  // countdownToTurnOn: must not switch itself back on
+                timers[0].data.type = EZB_ZCL_ATTR_TYPE_UINT16;
+                timers[0].data.size = 2;
+                timers[0].data.value = &never;
+                timers[1].id = 0x0001;  // countdownToTurnOff
+                timers[1].data.type = EZB_ZCL_ATTR_TYPE_UINT16;
+                timers[1].data.size = 2;
+                timers[1].data.value = &off_after;
+                ezb_zcl_write_attr_cmd_t write = {};
+                write.cmd_ctrl.dst_addr = dst;
+                write.cmd_ctrl.dst_ep = t.ep;
+                write.cmd_ctrl.src_ep = 1;
+                write.cmd_ctrl.cluster_id = 0xFF03;
+                write.cmd_ctrl.manuf_code = 0x1407;
+                write.cmd_ctrl.fc.manuf_specific = 1;
+                write.payload.attr_number = on ? 2 : 1;
+                write.payload.attr_field = timers;
+                if (!t.group) ezb_zcl_write_attr_cmd_req(&write);
+
+                ezb_zcl_on_off_cmd_t cmd = {};
+                cmd.cmd_ctrl.dst_addr = dst;
+                cmd.cmd_ctrl.dst_ep = t.ep;
+                cmd.cmd_ctrl.src_ep = 1;
+                if (!t.group) {  // tells us whether the command reached the outlet
+                  cmd.cmd_ctrl.cnf_ctx.user_ctx = (void *) (uintptr_t) key(t);
+                  cmd.cmd_ctrl.cnf_ctx.cb = [](ezb_af_user_cnf_t *cnf, void *ctx) {
+                    for (int i = 0; i < n_live; i++) {
+                      Target &o = live[i];
+                      if (o.group || key(o) != (uint32_t) (uintptr_t) ctx) continue;
+                      if (cnf->status != 0) {
+                        if (!o.failed)
+                          ESP_LOGW("thawmostat", "outlet 0x%04x endpoint %u: command not delivered (0x%02x)", o.addr,
+                                   (unsigned) o.ep, (unsigned) cnf->status);
+                        o.failed = true;
+                        o.reported = -1;
+                        // Don't sit out the confirmed-outlet refresh interval.
+                        const uint32_t soon = o.misses <= 1 ? 10000 : o.misses == 2 ? 30000 : 60000;
+                        o.wait = std::min(o.wait, soon);
+                      } else {
+                        o.failed = false;
+                      }
+                    }
+                  };
+                }
+                if (!on) return ezb_zcl_on_off_off_cmd_req(&cmd) == EZB_ERR_NONE;
+
+                bool ok = true;
+                if (plain_on) ok = ezb_zcl_on_off_on_cmd_req(&cmd) == EZB_ERR_NONE;
+                if (timer_s > 0) {  // last, so the timer is what remains in force
+                  ezb_zcl_on_off_on_with_timed_off_cmd_t timed = {};
+                  timed.cmd_ctrl = cmd.cmd_ctrl;
+                  timed.payload.on_time = timer_s * 10;  // tenths of a second
+                  ok = ezb_zcl_on_off_on_with_timed_off_cmd_req(&timed) == EZB_ERR_NONE && ok;
+                }
+                return ok;
+              };
+
+              const uint16_t safety_s = (uint16_t) (id(safety_off) * 60);
+              // A test only ever arms the outlet for the rest of the test.
+              const uint16_t timer_s =
+                  test_only ? (uint16_t) std::max<int32_t>(5, (int32_t) (id(test_until) - now) / 1000) : safety_s;
+              const int8_t desired = !output ? 0 : test_only ? 2 : 1;
+
+              // Take in new wishes and new reports. Nothing here sends anything.
+              for (int i = 0; i < n_live; i++) {
+                Target &t = live[i];
+                if (t.hub) continue;
+                if (t.desired != desired) {
+                  if ((t.desired > 0) != (desired > 0)) {  // old reports prove nothing now
+                    t.reported = -1;
+                    t.misses = 0;
+                    t.plain_sent = false;
+                    for (int k = 0; k < 16; k++)
+                      if (t.addr != 0xFFFF && id(fb_key)[k] == key(t)) id(fb_new)[k] = false;
+                  }
+                  t.desired = desired;
+                  t.tries = 0;
+                  t.wait = 0;
+                  t.armed = false;
+                  t.wrong = false;
+                }
+                if (t.group) continue;
+                if (t.addr != 0xFFFF)
+                  for (int k = 0; k < 16; k++) {
+                    if (!id(fb_new)[k] || id(fb_key)[k] != key(t)) continue;
+                    id(fb_new)[k] = false;
+                    if (now - id(fb_at)[k] >= 60000) continue;  // left over from long ago
+                    const int8_t was = t.reported;
+                    t.reported = id(fb_on)[k];
+                    t.reported_at = id(fb_at)[k];
+                    t.failed = false;
+                    if (t.reported == output) {
+                      t.misses = 0;
+                      if (output && t.tries > 0 && !t.plain_sent) t.timed = true;
+                      if (was != t.reported)
+                        ESP_LOGI(TAG, "outlet 0x%04x endpoint %u: confirmed %s", t.addr, (unsigned) t.ep,
+                                 output ? "ON" : "OFF");
+                      // Schedule the refresh once, when first confirmed. Outlets
+                      // that repeat their state often must not keep postponing it.
+                      if (was != t.reported && t.tries > 0) {
+                        t.wait = now - t.sent_at + REFRESH_MS;
+                        if (desired == 1 && timer_s > 0 && t.armed)
+                          t.wait = std::min<uint32_t>(t.wait, t.armed_at + timer_s * 1000UL + 2000 - t.sent_at);
+                      }
+                    } else if (t.tries > 0 && (was == (int8_t) output || t.wait > 60000)) {
+                      // It was right, or nothing is due for a while: switched by
+                      // hand, timer ran out, ...
+                      ESP_LOGW(TAG, "outlet 0x%04x endpoint %u: says %s, wanted %s", t.addr, (unsigned) t.ep,
+                               t.reported ? "ON" : "OFF", output ? "ON" : "OFF");
+                      // Resend soon, but not over and over against something that
+                      // keeps switching itself back (an overload cut-out, say).
+                      const bool recently = t.corrected && now - t.corrected_at < 60000;
+                      t.corrected = true;
+                      t.corrected_at = now;
+                      t.tries = 0;
+                      t.wait = std::max<uint32_t>(5000, now - t.sent_at + (recently ? 60000 : 1000));
+                    }
+                  }
+                if (t.reported >= 0 && now - t.reported_at >= FEEDBACK_MS) t.reported = -1;
+                const bool wrong = t.sent >= 0 && t.reported >= 0 && t.reported != output;
+                if (wrong && !t.wrong) t.wrong_since = now;
+                t.wrong = wrong;
+              }
+
+              // One transmission per second. Removed outlets are switched off
+              // first, then the bound ones take turns.
+              bool used = false;
+              for (int i = 0; i < n_gone && !used; i++) {
+                Target &t = gone[i];
+                if (now - t.sent_at < t.wait) continue;
+                used = true;
+                t.sent_at = now;
+                t.wait = ++t.tries == 1 ? 10000 : 30000;
+                if (locate(t)) {
+                  if ((t.group || t.addr != 0x0000) && !transmit(t, false, false, safety_s)) t.tries--;  // try again
+                } else {
+                  ask_address(t);
+                }
+                if (t.tries >= 3) {
+                  if (t.bound && !t.group) feedback_binding(t, false);
+                  gone[i] = gone[--n_gone];
+                }
+              }
+              for (int k = 0; k < n_live && !used; k++) {
+                const int i = (cursor + k) % n_live;
+                Target &t = live[i];
+                if (t.hub || now - t.sent_at < t.wait) continue;
+                used = true;
+                cursor = i + 1;
+                t.sent_at = now;
+                if (t.tries < 250) t.tries++;
+                const bool found = locate(t);
+                if (!t.group && (!found || t.failed)) ask_address(t);  // unknown, or stale
+                if (!found) {
+                  t.wait = t.tries == 1 ? 5000 : t.tries == 2 ? 10000 : t.tries == 3 ? 30000 : 60000;
+                  t.sought = true;
+                  ESP_LOGD(TAG, "outlet %08x%08x: looking for its address, attempt %u", (unsigned) (t.ieee >> 32),
+                           (unsigned) t.ieee, (unsigned) t.tries);
+                  continue;  // the lookup was this second's transmission
+                }
+                // Zigbee2MQTT (and others) bind our On/Off to themselves when they
+                // set us up. Address 0 is that coordinator, not an outlet.
+                if (!t.group && t.addr == 0x0000) {
+                  t.hub = true;
+                  used = false;
+                  continue;
+                }
+                if (t.sought) {  // lookups are not attempts to switch it
+                  t.sought = false;
+                  t.tries = 1;
+                }
+                // Ask before commanding, so the change this causes is reported.
+                if (!t.group && !t.bound && t.reported < 0 && t.binds < 3) {
+                  t.binds++;
+                  feedback_binding(t, true);
+                }
+                // With a timer, try the timed On alone first. Outlets that don't
+                // understand it need the plain On as well, from the second
+                // attempt. One that has switched on from the timed On alone gets
+                // the plain On only after two sends go unconfirmed.
+                const bool plain_on = output && (timer_s == 0 || (t.timed ? t.misses >= 2 : t.tries >= 2));
+                ESP_LOGD(TAG, "outlet 0x%04x endpoint %u: %s%s, attempt %u, timer %u s", t.group ? t.group_id : t.addr,
+                         (unsigned) t.ep, output ? "ON" : "OFF", plain_on ? " (with plain On)" : "",
+                         (unsigned) t.tries, output ? (unsigned) timer_s : 0u);
+                if (!transmit(t, output, plain_on, timer_s)) {
+                  if (t.refused < 250) t.refused++;
+                  if (t.refused == 1 || t.refused % 30 == 0)
+                    ESP_LOGW(TAG, "the Zigbee stack refused a command (%u in a row); retrying", (unsigned) t.refused);
+                  t.tries--;
+                  t.wait = std::min<uint32_t>(t.refused * 2000UL, 10000);
+                  break;
+                }
+                t.refused = 0;
+                t.sent = output;
+                if (plain_on) t.plain_sent = true;
+                if (t.reported == output) {
+                  t.wait = REFRESH_MS;
+                } else {  // unconfirmed: 10 s, 30 s, then every minute
+                  if (t.misses < 250) t.misses++;
+                  t.wait = t.misses == 1 ? 10000 : t.misses == 2 ? 30000 : 60000;
+                }
+                if (desired == 1 && timer_s > 0) {
+                  // Not every outlet restarts its timer on a repeat. So also send
+                  // just after it runs out, to switch straight back on.
+                  if (!t.armed || (t.tries == 2 && t.reported != 1) || now - t.armed_at >= timer_s * 1000UL) {
+                    t.armed = true;
+                    t.armed_at = now;
+                  }
+                  t.wait = std::min<uint32_t>(t.wait, t.armed_at + timer_s * 1000UL + 2000 - now);
+                }
+              }
+
+              n_outlets = n_trouble = n_confirmed = 0;
+              // Before leaving the network: every outlet has said it is off, or
+              // has been told twice without saying anything. Groups never say.
+              bool all_off = have_table && !output && n_gone == 0;
+              for (int i = 0; i < n_live; i++) {
+                const Target &t = live[i];
+                if (t.hub) continue;
+                n_outlets++;
+                if (t.sent != 0 || !(t.reported == 0 || (t.reported < 0 && (t.group || t.tries >= 2)))) all_off = false;
+                if (t.failed || t.refused >= 4 || (!t.group && t.addr == 0xFFFF && t.tries >= 3) ||
+                    (t.wrong && now - t.wrong_since >= 60000))
+                  n_trouble++;
+                if (!t.group && t.reported == 1) n_confirmed++;
+              }
+              id(outlets_off) = all_off;
+            }
+            esp_zigbee_lock_release();
+          }
+
+          // ---- tell the hub (only what changed) ----
+          static int16_t shown_temp = INT16_MIN;
+          static int shown_heating = -1, shown_problem = -1, shown_test = 0;
+          static int shown_confirmed = -1, shown_trouble = -1;
+          const int16_t temp = std::isnan(coldest) ? INT16_MIN : (int16_t) lroundf(coldest * 100.0f);
+          const bool problem = quiet > 0 || faulty > 0 || missing || lost;
+          const bool confirmed = n_outlets > 0 && n_confirmed == n_outlets;
+          const bool trouble = n_trouble > 0 || too_many || (up_a_minute && have_table && n_outlets == 0);
+          if (temp != shown_temp) id(z_temperature).set_attr(shown_temp = temp);
+          if ((int) output != shown_heating) id(z_heating).set_attr((bool) (shown_heating = output));
+          if ((int) problem != shown_problem) id(z_problem).set_attr((bool) (shown_problem = problem));
+          if ((int) id(testing) != shown_test) {
+            id(z_test).set_attr((bool) (shown_test = id(testing)));
+            id(z_test).report();
+          }
+          if ((int) confirmed != shown_confirmed) id(z_confirmed).set_attr((bool) (shown_confirmed = confirmed));
+          if ((int) trouble != shown_trouble) id(z_outlet_problem).set_attr((bool) (shown_trouble = trouble));
+
+          // Once on the network, send every value to the hub, one a second, so
+          // none is left unknown or out of date after a start. These go straight
+          // to the coordinator and need no bindings.
+          static int told = -10;  // the first seconds let the values settle
+          if (joined && told < 15) {
+            decltype(id(z_on)) values[] = {
+                id(z_heating), id(z_problem),      id(z_confirmed), id(z_outlet_problem), id(z_test),   id(z_update),
+                id(z_enabled), id(z_heat_if_lost), id(z_on),        id(z_off),            id(z_warning),
+                id(z_timeout), id(z_safety),       id(z_led),       id(z_temperature)};
+            // No temperature yet: it is sent when the first reading arrives.
+            if (told >= 0 && !(values[told] == id(z_temperature) && std::isnan(coldest))) values[told]->report();
+            told++;
+          }
+
+          // What the LED shows. State: 0 no network, 1 waiting for a first
+          // reading, 2 idle, 3 heating, 4 no usable temperature, 5 test.
+          // Warning, alternating with 1-3: 1 outlet, 2 sensor.
+          static bool had_reading = false;
+          if (fresh > 0) had_reading = true;
+          const bool no_outlet = up_a_minute && n_outlets == 0;
+          id(led_state) = !commissioned ? 0 : lost ? 4 : id(testing) ? 5 : output ? 3 : had_reading ? 2 : 1;
+          id(led_warning) = (no_outlet || trouble) ? 1 : (quiet > 0 || faulty > 0 || missing) ? 2 : 0;
+
+          static uint32_t log_at = 0;
+          if (now - log_at >= 300000 || (log_at == 0 && up_a_minute)) {
+            log_at = now;
+            ESP_LOGI(TAG,
+                     "%s: coldest %.1f C from %d sensor(s), %d overdue, %d outlet binding(s), %d confirmed on, heat %s",
+                     joined ? "joined" : commissioned ? "not yet rejoined" : "not joined", coldest, fresh, quiet,
+                     n_outlets, n_confirmed, output ? "ON" : "OFF");
+          }
+          static uint32_t detail_at = 0;
+          if (now - detail_at >= 60000) {
+            detail_at = now;
+            for (int i = 0; i < 8; i++)
+              if (id(s_id)[i] != 0)
+                ESP_LOGD(TAG, "  sensor %08x%08x: %.1f C, %u s ago", (unsigned) (id(s_id)[i] >> 32),
+                         (unsigned) id(s_id)[i], id(s_temp)[i], (unsigned) ((now - id(s_seen)[i]) / 1000));
+            auto state = [](int8_t v) { return v < 0 ? "nothing" : v ? "ON" : "OFF"; };
+            // The Zigbee task changes the outlet list, so log a copy of it.
+            static Target copy[16];
+            int n_copy = 0;
+            if (esp_zigbee_lock_acquire(pdMS_TO_TICKS(100))) {
+              n_copy = n_live;
+              for (int i = 0; i < n_copy; i++) copy[i] = live[i];
+              esp_zigbee_lock_release();
+            }
+            for (int i = 0; i < n_copy; i++) {
+              const Target &t = copy[i];
+              if (!t.hub)
+                ESP_LOGD(TAG, "  %s 0x%04x endpoint %u: last sent %s, last report %s, attempts %u%s",
+                         t.group ? "group" : "outlet", t.group ? t.group_id : t.addr, (unsigned) t.ep, state(t.sent),
+                         state(t.reported), (unsigned) t.tries, t.failed ? ", last command not delivered" : "");
+            }
+          }
+
+  # ---------------- Wi-Fi setup ----------------
+  # Connected to a computer without a working Wi-Fi saved: Wi-Fi is on alongside
+  # Zigbee for up to 10 minutes. It slows Zigbee down, so never on a charger. With
+  # a serial chip as the log port the board cannot tell, and assumes a computer.
+  - interval: 1s
+    then:
+      - lambda: |-
+          static bool offered = false, open = false;
+          static uint32_t opened_at = 0, joined_at = 0;
+          if (!offered && (!id(wifi_saved) || id(wifi_failed))) {
+            #ifdef USE_LOGGER_UART_SELECTION_USB_SERIAL_JTAG
+            offered = usb_serial_jtag_is_connected();
+            #else
+            offered = true;
+            #endif
+            if (offered) id(wifi_setup) = true;
+          }
+          if (!id(wifi_setup)) return;
+          auto *station = wifi::global_wifi_component;
+          const uint32_t now = millis();
+          if (!open) {
+            open = true;
+            opened_at = now;
+            joined_at = 0;
+            station->enable();  // does nothing if it is already on
+            ESP_LOGI("thawmostat", "Wi-Fi setup: ready for 10 minutes, choose Configure Wi-Fi over USB");
+          }
+          bool finished = false;
+          if (station->is_connected()) {
+            if (joined_at == 0) joined_at = now;
+            if (now - joined_at >= 15000) {  // time for ESPHome Web to show the result
+              id(wifi_saved) = true;
+              finished = true;
+              nvs_handle_t nvs;
+              if (id(wifi_failed) && nvs_open("thawmostat", NVS_READWRITE, &nvs) == ESP_OK) {
+                nvs_set_u8(nvs, "wifi_failed", 0);
+                nvs_commit(nvs);
+                nvs_close(nvs);
+              }
+              id(wifi_failed) = false;
+              ESP_LOGI("thawmostat", "Wi-Fi setup: done, back to Zigbee only");
+            }
+          } else {
+            joined_at = 0;
+            if (now - opened_at >= 600000) {
+              finished = true;
+              ESP_LOGW("thawmostat", "Wi-Fi setup: no details entered in 10 minutes, giving up");
+            }
+          }
+          if (finished) {
+            station->disable();
+            open = false;
+            id(wifi_setup) = false;
+          }
+
+  # ---------------- status LED ----------------
+  - interval: 100ms
+    then:
+      - lambda: |-
+          if (id(updating)) return;  // stay on cyan
+          static uint32_t ticks = 0, down_at = 0;
+          static bool down = false, identifying = false;
+          static int shown = -1;
+          const uint32_t now = millis();
+          const bool phase = (ticks / 5) % 2 == 0;  // changes every half second
+          if (ticks % 5 == 0 && esp_zigbee_lock_acquire(pdMS_TO_TICKS(10))) {
+            identifying = false;
+            for (uint8_t ep = 1; ep <= 6; ep++) identifying = identifying || ezb_zcl_is_identifying(ep);
+            esp_zigbee_lock_release();
+          }
+          ticks++;
+
+          // BOOT held long enough that releasing it leaves the network, or
+          // leaving now. The limits match the button's on_click below.
+          if (id(boot_button).state) {
+            if (!down) down_at = now;
+            down = true;
+          } else {
+            down = false;
+          }
+          const bool reset_pending = id(leaving) || (down && now - down_at >= 5000 && now - down_at <= 30000);
+
+          enum { OFF, BLUE, GREEN, AMBER, RED, PURPLE, WHITE, CYAN };
+          static const float RGB[8][3] = {{0, 0, 0}, {0, 0, 1}, {0, 1, 0}, {1, 0.6f, 0},
+                                          {1, 0, 0}, {1, 0, 1}, {1, 1, 1}, {0, 1, 1}};
+          static const int BASE[6] = {BLUE, BLUE, GREEN, AMBER, RED, WHITE};
+          const int state = id(led_state);
+          float level = id(led_percent) / 100.0f;
+          int color;
+          if (identifying) {  // these two show even with the LED turned off
+            color = phase ? BLUE : WHITE;
+            level = 1.0f;
+          } else if (reset_pending) {
+            color = phase ? WHITE : OFF;
+            level = 1.0f;
+          } else {
+            color = BASE[state];
+            if ((state == 0 || state == 4) && !phase) color = OFF;  // flashing
+            if (state >= 1 && state <= 3 && id(led_warning) != 0 && !phase)
+              color = id(led_warning) == 1 ? PURPLE : WHITE;
+            if (id(led_reading) > 0 && state != 0) color = CYAN;
+          }
+          if (id(led_reading) > 0) id(led_reading)--;
+          if (level <= 0.0f) color = OFF;
+
+          const int look = color == OFF ? 0 : color * 1000 + (int) lroundf(level * 100.0f);
+          if (look == shown) return;
+          shown = look;
+          auto call = id(status_led).make_call();
+          call.set_transition_length(0);
+          call.set_save(false);  // a blinking light is not worth flash writes
+          if (color == OFF) {
+            call.set_state(false);
+          } else {
+            call.set_state(true);
+            call.set_brightness(level);
+            call.set_rgb(RGB[color][0], RGB[color][1], RGB[color][2]);
+          }
+          call.perform();
+
+binary_sensor:
+  - platform: gpio
+    id: boot_button
+    internal: true
+    pin:
+      number: GPIO9
+      mode: INPUT_PULLUP
+      inverted: true
+      ignore_strapping_warning: true
+    filters:
+      - delayed_on_off: 20ms
+    on_click:
+      - min_length: 50ms
+        max_length: 1s
+        then:
+          - lambda: |-
+              id(test_until) = millis() + 120000;
+              id(testing) = true;
+      - min_length: 5s
+        max_length: 30s
+        then:
+          - script.execute: leave_network
+
+light:
+  - platform: esp32_rmt_led_strip
+    id: status_led
+    internal: true
+    pin:
+      number: GPIO8
+      ignore_strapping_warning: true
+    num_leds: 1
+    chipset: WS2812
+    channel_colors: GRB
+    gamma_correct: 1.0        # so 15 % brightness means 15 %
+    default_transition_length: 0s
+    restore_mode: ALWAYS_OFF
