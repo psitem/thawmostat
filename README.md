@@ -79,12 +79,12 @@ The first installation is over USB, using a data cable. After that, you can also
 
 This is the easiest method, and you don't need to install ESPHome. It suits an ESP32-C6 board with at least 4 MB of flash, an RGB LED on GPIO8 and a BOOT button on GPIO9.
 
-1. Download [thawmostat-firmware-v2.5.0.bin](thawmostat-firmware-v2.5.0.bin).
+1. Download the `.bin` file from the [latest release](https://github.com/psitem/thawmostat/releases/latest), not the `.ota.bin` file.
 2. Open [ESPHome Web](https://web.esphome.io/) in desktop Chrome or Edge. Select **Connect** and choose the board's serial port.
 3. Select **Install**. Skip **Prepare for first use**.
 4. Select **Choose File**, open the `.bin` file and select **Install**. Wait for it to finish before disconnecting the board.
 
-If the board is already in use, update it as described below instead. Flashing this file may erase its network, bindings and settings.
+If the board is already in use, update it as described below instead. ESPHome Web erases the board before installing this file, including its network, bindings, settings and Wi-Fi details.
 
 ### Build with ESPHome Device Builder
 
@@ -93,11 +93,11 @@ Use this method to change the pins or default settings, or if you prefer to buil
 1. Create a device in ESPHome Device Builder. Open **Edit** and replace the entire configuration with the contents of [thawmostat.yaml](thawmostat.yaml).
 2. Save and **Validate**. Select **Install**, choose the USB option for the computer the board is connected to, and select its serial port.
 
-If Device Builder can't reach the board's USB port, choose the manual download option instead and save the **factory** format file. Then flash that file with ESPHome Web as described above.
+If Device Builder can't reach the board's USB port, choose the manual download option instead and save the **factory** format file. Then flash that file with ESPHome Web as described above, which erases the board first.
 
 ### Update a board that has already joined
 
-You can update from Device Builder over USB, or [over Wi-Fi](#update-over-wi-fi). Both should keep the network, bindings and settings. Afterwards, press **Interview** on the device in Zigbee2MQTT so that any new controls appear. The board sends all its values to the hub a few seconds after joining, so none should stay "Unknown".
+You can update from Device Builder over USB, or [over Wi-Fi](#update-over-wi-fi). Both normally keep the network, bindings and settings. The exception is a USB install that opens in a new browser tab, which erases the board first. Afterwards, press **Interview** on the device in Zigbee2MQTT so that any new controls appear. The board sends all its values to the hub a few seconds after joining, so none should stay "Unknown".
 
 Zigbee2MQTT remembers control names it has already read. If one keeps an old name (**Heating** instead of **Heat demand**), read the `description` attribute of `genBinaryInput` on endpoint 1 in the **Dev console**, then restart Zigbee2MQTT.
 
@@ -117,7 +117,7 @@ About 15 seconds after it connects, the board turns Wi-Fi off again, and the pag
 
 1. Turn on **Wireless update**. The LED stays solid cyan.
 2. After about 10 seconds, open `http://thawmostat.local` on a phone or computer on the same network. If that doesn't load, use the board's IP address, which your router can show you.
-3. Choose the **OTA** firmware file and select **Install**. Use [thawmostat-firmware-v2.5.0.ota.bin](thawmostat-firmware-v2.5.0.ota.bin), or the OTA format download from Device Builder. The page refuses the factory file.
+3. Choose the **OTA** firmware file and select **Install**. Use the `.ota.bin` file from the [latest release](https://github.com/psitem/thawmostat/releases/latest), or the OTA format download from Device Builder. The page refuses the factory file.
 
 After the update, or after 10 minutes without one, the board restarts on Zigbee and the switch turns off.
 
@@ -313,7 +313,7 @@ this->event_.report_attr.variables.next = nullptr;
 
 This project is licensed under the [GNU General Public License v3.0](LICENSE).
 
-The ready-made firmware files are v2.5.0, built from [thawmostat.yaml](thawmostat.yaml) with ESPHome 2026.12.2. They also contain GPLv3 code from [ESPHome](https://github.com/esphome/esphome) and from [zigbee_esphome](https://github.com/luar123/zigbee_esphome) at the commit pinned in the YAML. If you distribute compiled firmware yourself, the GPLv3 requires you to make the corresponding source code available as well.
+The ready-made firmware files in the [latest release](https://github.com/psitem/thawmostat/releases/latest) are built from the `thawmostat.yaml` in the same release, with ESPHome 2026.12.2. They also contain GPLv3 code from [ESPHome](https://github.com/esphome/esphome) and from [zigbee_esphome](https://github.com/luar123/zigbee_esphome) at the commit pinned in the YAML. If you distribute compiled firmware yourself, the GPLv3 requires you to make the corresponding source code available as well.
 
 The firmware also contains Espressif's esp-zigbee library, which is under the Apache License 2.0 but is partly supplied as precompiled files without source.
 

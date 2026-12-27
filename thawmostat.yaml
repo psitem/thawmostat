@@ -28,7 +28,7 @@
 substitutions:
   name: thawmostat
   friendly_name: Thawmostat
-  version: "2.5.0"
+  version: "2.5.1"
   # Factory defaults. Users change these over Zigbee, not here.
   default_on_c: "1.5"            # heat on at or below
   default_off_c: "3.5"           # heat off at or above
@@ -938,6 +938,7 @@ interval:
             uint8_t misses;    // sends not yet confirmed by a report
             uint8_t refused;   // sends the stack refused, in a row
             uint8_t tries;     // attempts since "desired" last changed
+            uint8_t retries;   // for the log: repeats since it last confirmed
             uint8_t binds;     // report requests made
             uint32_t sent_at;  // last attempt
             uint32_t wait;     // next attempt this long after it (0 = now)
@@ -1317,6 +1318,7 @@ interval:
                   }
                   t.desired = desired;
                   t.tries = 0;
+                  t.retries = 0;
                   t.wait = 0;
                   t.armed = false;
                   t.wrong = false;
@@ -1333,6 +1335,7 @@ interval:
                     t.failed = false;
                     if (t.reported == output) {
                       t.misses = 0;
+                      t.retries = 0;
                       if (output && t.tries > 0 && !t.plain_sent) t.timed = true;
                       if (was != t.reported)
                         ESP_LOGI(TAG, "outlet 0x%04x endpoint %u: confirmed %s", t.addr, (unsigned) t.ep,
@@ -1421,10 +1424,19 @@ interval:
                 // attempt. One that has switched on from the timed On alone gets
                 // the plain On only after two sends go unconfirmed.
                 const bool plain_on = output && (timer_s == 0 || (t.timed ? t.misses >= 2 : t.tries >= 2));
-                ESP_LOGD(TAG, "outlet 0x%04x endpoint %u: %s%s, attempt %u, timer %u s", t.group ? t.group_id : t.addr,
-                         (unsigned) t.ep, output ? "ON" : "OFF", plain_on ? " (with plain On)" : "",
-                         (unsigned) t.tries, output ? (unsigned) timer_s : 0u);
+                // Only a repeat to an outlet that hasn't confirmed is a retry, not
+                // the regular refresh. Groups never confirm.
+                const bool retry = !t.group && t.tries > 1 && t.reported != output;
+                char again[24] = "";
+                if (retry) {
+                  if (t.retries < 250) t.retries++;
+                  snprintf(again, sizeof(again), ", retry %u", (unsigned) t.retries);
+                }
+                ESP_LOGD(TAG, "outlet 0x%04x endpoint %u: %s%s%s, timer %u s", t.group ? t.group_id : t.addr,
+                         (unsigned) t.ep, output ? "ON" : "OFF", plain_on ? " (with plain On)" : "", again,
+                         output ? (unsigned) timer_s : 0u);
                 if (!transmit(t, output, plain_on, timer_s)) {
+                  if (retry) t.retries--;  // it never went out
                   if (t.refused < 250) t.refused++;
                   if (t.refused == 1 || t.refused % 30 == 0)
                     ESP_LOGW(TAG, "the Zigbee stack refused a command (%u in a row); retrying", (unsigned) t.refused);
@@ -1538,10 +1550,12 @@ interval:
             }
             for (int i = 0; i < n_copy; i++) {
               const Target &t = copy[i];
-              if (!t.hub)
-                ESP_LOGD(TAG, "  %s 0x%04x endpoint %u: last sent %s, last report %s, attempts %u%s",
-                         t.group ? "group" : "outlet", t.group ? t.group_id : t.addr, (unsigned) t.ep, state(t.sent),
-                         state(t.reported), (unsigned) t.tries, t.failed ? ", last command not delivered" : "");
+              if (t.hub) continue;
+              char retries[24] = "";
+              if (!t.group) snprintf(retries, sizeof(retries), ", retries %u", (unsigned) t.retries);
+              ESP_LOGD(TAG, "  %s 0x%04x endpoint %u: last sent %s, last report %s%s%s", t.group ? "group" : "outlet",
+                       t.group ? t.group_id : t.addr, (unsigned) t.ep, state(t.sent), state(t.reported), retries,
+                       t.failed ? ", last command not delivered" : "");
             }
           }
 
