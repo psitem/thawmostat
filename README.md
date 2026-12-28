@@ -11,7 +11,7 @@ TL;DR: An ESPHome-based Zigbee thermostat that automatically controls outlets ba
 
 ## Background
 
-I live in a place that experiences mild winters. Used to be that I worked from home and could just bring my chickens warm liquid water in the mornings and replenish it later in the day if needed, but that's no longer the case. Last winter I got them some cheap heated water dishes (Amazon [B0FKMJJ2VB](https://link.amazon/B05LcxhxC)) which lack any thermostatic control. They get the job done but often it's unnecessary to heat the water all day.
+I live in a place that experiences mild winters. Used to be that I worked from home and. on those occassions where freezing was a risk, I could just bring my chickens warm liquid water in the mornings and replenish it later in the day if needed. But that's no longer my situation. Last winter I got them some cheap heated water dishes (Amazon [B0FKMJJ2VB](https://link.amazon/B05LcxhxC)) which lack any thermostatic control. They get the job done but often it's unnecessary to heat the water all day.
 
 An automation in Home Assistant using a temperature sensor and smart outlet is the obvious solution but building automations that are robust against real-world conditions involves a ton of trial-and-error. Have you ever had a power outage and when Home Assistant comes back, the Zigbee2MQTT add-on didn't work without a subsequent restart? I have. 
 
